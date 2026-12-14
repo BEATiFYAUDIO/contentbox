@@ -72,18 +72,17 @@ recipe. No macOS or Linux workflow is changed.
 
 ### Provider selection
 
-The founder approved resuming Azure Artifact Signing Basic activation on December
-14, 2026, using the existing subscription and Darryl Hillock's individual Canadian
-publisher identity. Signing remains disabled until the Public Trust identity and
-profile are verified. Alternative providers have not been purchased or activated.
-The workflow still permits unsigned *staging and tests*, not unsigned releases.
-`WINDOWS_SIGNING_ENABLED` must remain unset/false at repository level. The optional
-Azure job also requires repository-level `CERTIFYD_SIGNING_PROVIDER=artifact-signing`.
-Neither switch has been enabled.
+Azure Artifact Signing Basic was activated on December 14, 2026 using the existing
+subscription and verified individual publisher Darryl A Hillock. Public Trust
+profile `certifyd-core-public` is active. `WINDOWS_SIGNING_ENABLED=true` and
+`CERTIFYD_SIGNING_PROVIDER=artifact-signing` enable the protected signing job.
+Signing defaults to enabled for release dispatches; unsigned staging remains
+available for build tests but cannot produce a distributable installer.
+Alternative providers have not been purchased or activated.
 
 `windows-signing-provider.ps1` is the provider-specific boundary:
 
-- `artifact-signing`: official SignTool Dlib and Azure metadata; retained, disabled.
+- `artifact-signing`: official SignTool Dlib and Azure metadata; active through OIDC.
 - `certificate-store`: standard SignTool with an exact certificate thumbprint in
   `CurrentUser\My` or `LocalMachine\My`. This supports compatible hardware token
   middleware and cloud KSPs (for example SSL.com eSigner CKA) once provisioned.
@@ -99,7 +98,7 @@ installation tests remain shared. Use a controlled Windows signing machine for a
 physical token; GitHub-hosted runners cannot access a USB token on the founder's PC.
 Do not expose that machine or its signing key to pull-request code.
 
-### Optional Azure configuration — not activated
+### Azure configuration
 
 Inspect and reuse the existing paid subscription, signing account and validated
 identity first. The approved service tier is Basic; use a **Public Trust** profile.
@@ -136,12 +135,15 @@ verification to make a release pass.
 
 ### Windows acceptance and rollback
 
-A Windows CI success does not prove browser download reputation. Before approving
-distribution, download the exact candidate on a standard Windows 10/11 computer
-with Defender, SmartScreen and normal browser download protections enabled. Check
-publisher identity, install, launch, upgrade an existing beta and confirm existing
-creator data remains accessible. Record any reputation warning accurately; do not
-claim a new signature immediately guarantees SmartScreen reputation.
+The founder authorized GitHub Actions as the Beta 27 Windows release acceptance
+path on December 14, 2026. Validate the exact signed artifact with Defender active,
+current signatures, no scan exclusions, and real installation/runtime checks.
+`verify_signed_run` runs those checks without rebuilding or signing; the optional
+`public_installer_url` also verifies the released HTTPS download. Save protection
+state and scan/install results. Physical Windows testing is not a release blocker
+for this approved distribution; real-world SmartScreen behavior will be observed
+at the next creator installation. CI does not prove browser download reputation,
+and a valid signature does not guarantee the absence of SmartScreen warnings.
 
 If signing or verification fails, no final release artifact is produced. Leave the
 currently published beta unchanged, diagnose the failed gate and rerun. If rolling
