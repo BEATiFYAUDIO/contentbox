@@ -21,6 +21,27 @@ Expect-Failure { Invoke-SignTool -Arguments @('-NoProfile', '-Command', 'exit 7'
 $env:CERTIFYD_SIGNTOOL = ''
 Expect-Failure { Invoke-SignTool -Arguments @('verify') } 'Missing verified'
 
+# The actual Beta 27 bcrypt package includes PE, ELF and Mach-O .node binaries.
+$fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory $fixtureRoot | Out-Null
+try {
+  $pe = [byte[]]::new(128)
+  $pe[0] = 0x4d; $pe[1] = 0x5a; $pe[60] = 64; $pe[64] = 0x50; $pe[65] = 0x45
+  $windowsAddon = Join-Path $fixtureRoot 'windows.node'
+  [IO.File]::WriteAllBytes($windowsAddon, $pe)
+  [IO.File]::WriteAllBytes((Join-Path $fixtureRoot 'linux.node'), [byte[]]@(0x7f, 0x45, 0x4c, 0x46))
+  [IO.File]::WriteAllBytes((Join-Path $fixtureRoot 'macos.node'), [byte[]]@(0xcf, 0xfa, 0xed, 0xfe))
+  $selected = @(Get-WindowsCodeFiles $fixtureRoot)
+  if ($selected.Count -ne 1 -or $selected[0].FullName -cne $windowsAddon) { throw 'Native format selection failed.' }
+  $passed++
+  $invalidAddon = Join-Path $fixtureRoot 'invalid.node'
+  [IO.File]::WriteAllBytes($invalidAddon, [byte[]]@(1, 2, 3, 4))
+  Expect-Failure { Get-WindowsCodeFiles $fixtureRoot } 'Unknown native addon format'
+  $pe[64] = 0
+  [IO.File]::WriteAllBytes($invalidAddon, $pe)
+  Expect-Failure { Test-WindowsNativeAddon $invalidAddon } 'Invalid PE signature'
+} finally { Remove-Item $fixtureRoot -Recurse -Force }
+
 function New-TestSignature {
   [pscustomobject]@{
     Status = 'Valid'
