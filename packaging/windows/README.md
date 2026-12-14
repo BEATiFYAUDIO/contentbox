@@ -26,21 +26,135 @@ Required on the build machine:
 
 The end user does not need Git, Node.js, npm, or Prisma.
 
-## Build
+## Signed release build
 
-From the repository root on Windows:
+Run **Windows Installer Validation** manually from the trusted release branch.
+The version must match its existing `v<version>` tag and exact 40-character source
+commit. The default is production Beta 27, commit
+`e657c4f062e64551fd65a203d04bed8dc0ddb9ef`. Packaging controls come from the workflow
+revision; application and launcher source come from that immutable production
+commit. Existing published release assets are never replaced by this workflow.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-installer.ps1
-```
+The jobs separate dependency installation, Azure signing, and application execution:
 
-The script bundles Node `20.19.0` for Windows x64, installs Windows-compatible dependencies into staging, builds the dashboard, generates the Prisma client, validates the expected runtime files, and invokes Inno Setup.
+1. Build the Windows staging tree without Azure credentials.
+2. Use GitHub OIDC and the protected `windows-release` environment to sign and
+   timestamp unsigned packaged executables, native addons, libraries and scripts.
+   Preserve valid vendor signatures; reject invalid existing signatures. Inno's
+   signing hook signs its generated uninstaller and setup as well.
+3. In a new runner without Azure access, verify the installer and every installed
+   code file with SignTool and Get-AuthenticodeSignature. Check the expected
+   publisher, timestamps, inventory and SHA-256 hashes. Run the existing launch,
+   upgrade, reinstall, stop and user-data-preserving uninstall tests.
 
-Output:
+Only a successful validation job uploads the final review artifact:
 
 ```text
-.dist\windows-x64\installer\Certifyd-Core-Setup-<version>-win-x64.exe
+Certifyd-Core-Setup-<version>-win-x64-signed.exe
+SHA256SUMS.txt
+signature-inventory.json
+windows-validation-summary.md
 ```
+
+Intermediate stage and unvalidated candidate artifacts expire after one day.
+They are not release outputs. Checksums are calculated after signing. No job has
+release-write permission or deploys/publishes assets. Publication requires founder
+approval and the successful validation result for those exact artifact hashes.
+
+For local staging only (not a distributable installer):
+
+```powershell
+pwsh -NoProfile -File .\scripts\build-windows-installer.ps1 -Version 0.1.0-beta.27 -StageOnly
+```
+
+Unsigned installer compilation is disabled in both the build script and Inno
+recipe. No macOS or Linux workflow is changed.
+
+### Provider selection (activation paused)
+
+The founder paused Azure activation on December 14, 2026. Do not purchase, activate,
+configure paid resources or run real signing until a provider is chosen and approved.
+The workflow still permits unsigned *staging and tests*, not unsigned releases.
+`WINDOWS_SIGNING_ENABLED` must remain unset/false at repository level. The optional
+Azure job also requires repository-level `CERTIFYD_SIGNING_PROVIDER=artifact-signing`.
+Neither switch has been enabled.
+
+`windows-signing-provider.ps1` is the provider-specific boundary:
+
+- `artifact-signing`: official SignTool Dlib and Azure metadata; retained, disabled.
+- `certificate-store`: standard SignTool with an exact certificate thumbprint in
+  `CurrentUser\My` or `LocalMachine\My`. This supports compatible hardware token
+  middleware and cloud KSPs (for example SSL.com eSigner CKA) once provisioned.
+  It never imports or exports a PFX/private key or passes token PINs on the command
+  line. Provider authentication, middleware and runner provisioning are not yet
+  implemented or validated for any alternative provider.
+
+Both adapters require `CERTIFYD_SIGNING_SUBJECT` and a provider-supported RFC3161
+`CERTIFYD_TIMESTAMP_URL`. Certificate-store signing additionally requires
+`CERTIFYD_SIGNING_THUMBPRINT` and `CERTIFYD_SIGNING_STORE_LOCATION`. No provider or
+timestamp is silently selected. Packaging, Inno hooks, verification, checksums and
+installation tests remain shared. Use a controlled Windows signing machine for a
+physical token; GitHub-hosted runners cannot access a USB token on the founder's PC.
+Do not expose that machine or its signing key to pull-request code.
+
+### Optional Azure configuration — not activated
+
+Inspect and reuse the existing paid subscription, signing account and validated
+identity first. The approved service tier is Basic; use a **Public Trust** profile.
+Do not create a duplicate account, invent an identity or submit identity documents
+on behalf of the founder. Microsoft may require billing activation and identity
+verification before signing can succeed.
+
+Use a dedicated Entra application/service principal with a federated credential:
+
+- Issuer: `https://token.actions.githubusercontent.com`
+- Subject: `repo:BEATiFYAUDIO/contentbox:environment:windows-release`
+- Audience: `api://AzureADTokenExchange`
+- Role: **Artifact Signing Certificate Profile Signer**, scoped only to the
+  selected certificate profile (not subscription Contributor).
+
+Protect `windows-release` with selected-branch restrictions (main and the reviewed
+signing branch) and founder review. Limit who can edit workflows and environment
+configuration. Other branches must not be permitted to request this identity.
+No stored Azure client secret is needed. Remove the temporary signing branch from
+this policy after its changes are merged.
+
+Set these non-secret environment variables from the actual Azure resources:
+
+- `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
+- `ARTIFACT_SIGNING_ENDPOINT` (official regional HTTPS endpoint)
+- `ARTIFACT_SIGNING_ACCOUNT`, `ARTIFACT_SIGNING_PROFILE`
+- `CERTIFYD_SIGNING_SUBJECT` (exact validated X.509 subject; do not guess it)
+- `CERTIFYD_SIGNING_PROVIDER`, `CERTIFYD_TIMESTAMP_URL` (explicit approved configuration)
+
+The client uses the Azure CLI session established by azure/login; other credential
+providers are excluded. Pin official Microsoft SDK/client versions and verify the
+NuGet package signatures and Microsoft tool signatures before use. Never bypass
+verification to make a release pass.
+
+### Windows acceptance and rollback
+
+A Windows CI success does not prove browser download reputation. Before approving
+distribution, download the exact candidate on a standard Windows 10/11 computer
+with Defender, SmartScreen and normal browser download protections enabled. Check
+publisher identity, install, launch, upgrade an existing beta and confirm existing
+creator data remains accessible. Record any reputation warning accurately; do not
+claim a new signature immediately guarantees SmartScreen reputation.
+
+If signing or verification fails, no final release artifact is produced. Leave the
+currently published beta unchanged, diagnose the failed gate and rerun. If rolling
+back this integration, revert only the signing change on the release branch and
+keep Windows publication paused; never fall back to an unsigned public release.
+Disable the signing workflow or remove its profile-scoped role assignment to stop
+signing access. Do not delete existing identities, subscription resources or
+creator data as a rollback step.
+
+References:
+- https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart
+- https://learn.microsoft.com/en-us/azure/artifact-signing/how-to-signing-integrations
+- https://learn.microsoft.com/en-us/azure/artifact-signing/concept-resources-roles
+- https://github.com/Azure/artifact-signing-action/blob/main/docs/OIDC.md
+- https://jrsoftware.org/inno-setup/documentation/topic_setup_signtool.htm
 
 ## First Run
 

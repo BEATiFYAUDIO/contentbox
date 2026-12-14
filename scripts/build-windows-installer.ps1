@@ -1,7 +1,9 @@
 Param(
   [string]$Version = "0.1.0-beta",
   [string]$NodeVersion = "20.19.0",
-  [string]$InnoSetupCompiler = ""
+  [string]$InnoSetupCompiler = "",
+  [string]$SourceRoot = "",
+  [switch]$StageOnly
 )
 
 Set-StrictMode -Version Latest
@@ -70,7 +72,9 @@ if ($env:PROCESSOR_ARCHITECTURE -notin @("AMD64", "X86_64")) {
   Fail "This packaging pass targets Windows x64 only."
 }
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $StageOnly) { throw "Unsigned Windows installers are disabled. Use Windows Installer Validation to sign and verify this stage." }
+
+$repoRoot = if ($SourceRoot) { (Resolve-Path $SourceRoot).Path } else { Split-Path -Parent $PSScriptRoot }
 $distRoot = Join-Path $repoRoot ".dist\windows-x64"
 $stageRoot = Join-Path $distRoot "stage"
 $cacheDir = Join-Path $distRoot "cache"
@@ -81,7 +85,7 @@ $assetsStage = Join-Path $stageRoot "assets"
 $nodeDir = Join-Path $runtimeStage "node"
 $nodeZip = Join-Path $cacheDir "node-v$NodeVersion-win-x64.zip"
 $nodeUrl = "https://nodejs.org/dist/v$NodeVersion/node-v$NodeVersion-win-x64.zip"
-$iscc = Resolve-Iscc $InnoSetupCompiler
+$iscc = if (-not $StageOnly) { Resolve-Iscc $InnoSetupCompiler } else { "deferred to signing job" }
 $magick = Resolve-Magick
 
 Write-Host "[windows-package] Repo: $repoRoot"
@@ -189,15 +193,7 @@ foreach ($check in $checks) {
   }
 }
 
-$iss = Join-Path $repoRoot "packaging\windows\CertifydCore.iss"
-Write-Host "[windows-package] Building installer..."
-Invoke-Checked $iscc `
-  "/DSourceDir=$stageRoot" `
-  "/DOutputDir=$installerDir" `
-  "/DAppVersion=$Version" `
-  $iss
-
-Write-Host "[windows-package] Done."
-Get-ChildItem $installerDir -Filter "*.exe" | ForEach-Object {
-  Write-Host "[windows-package] Installer: $($_.FullName)"
+if ($StageOnly) {
+  Write-Host "[windows-package] Stage complete; not a distributable release."
+  return
 }

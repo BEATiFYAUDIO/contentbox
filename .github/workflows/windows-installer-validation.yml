@@ -1,419 +1,323 @@
+# Review artifacts only. No GitHub Release upload and no production deployment.
+# Signing is disabled until a provider is approved and WINDOWS_SIGNING_ENABLED is explicitly enabled.
 name: Windows Installer Validation
-
-on:
+'on':
   workflow_dispatch:
     inputs:
       version:
-        description: Certifyd Core package version to build
+        description: Production version (signing-only rebuild)
         required: true
-        default: 0.1.0-beta.10
+        default: 0.1.0-beta.27
       source_ref:
-        description: Exact source commit/ref to package
+        description: Exact production application commit (40-character SHA)
         required: true
-        default: 1f496f486fa1dee499f567388bf6accde8e04e83
-  push:
-    branches:
-      - "temp/windows-installer-validation-*"
-      - "temp/release-assembly-*"
-
+        default: e657c4f062e64551fd65a203d04bed8dc0ddb9ef
+      sign_release:
+        description: Enable signing only after provider activation is separately approved
+        type: boolean
+        required: true
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: windows-release-signing
+  cancel-in-progress: false
 env:
-  RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '0.1.0-beta.10' }}
-  RELEASE_SOURCE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.source_ref || github.sha }}
-
+  RELEASE_VERSION: ${{ inputs.version }}
+  RELEASE_SOURCE_REF: ${{ inputs.source_ref }}
+  RELEASE_SOURCE_COMMIT: ${{ inputs.source_ref }}
 jobs:
-  build-and-validate:
-    name: Build and validate Windows x64 installer
-    runs-on: windows-latest
+  build:
+    name: Build exact source without signing credentials
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/windows-artifact-signing'
+    runs-on: windows-2022
     timeout-minutes: 75
-
     steps:
-      - name: Check out release source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ env.RELEASE_SOURCE_REF }}
+    - name: Check out trusted packaging controls
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - name: Test signing failure gates
+      shell: pwsh
+      run: .\scripts\tests\windows_signing_gate.ps1
+    - name: Validate source input
+      shell: pwsh
+      run: if ($env:RELEASE_SOURCE_REF -notmatch '^[0-9a-f]{40}$') { throw 'Immutable source SHA required.' }
+    - name: Check out application source
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ env.RELEASE_SOURCE_REF }}
+        path: release-source
+        persist-credentials: false
+    - name: Verify immutable source
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if ($env:RELEASE_SOURCE_REF -notmatch '^[0-9a-f]{40}$') { throw 'An immutable 40-character source SHA is required.' }
+        if ($env:RELEASE_VERSION -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$') { throw 'Invalid release version.' }
+        $actual = (git -C release-source rev-parse HEAD).Trim()
+        if ($actual -cne $env:RELEASE_SOURCE_REF) { throw 'Source commit mismatch.' }
+        "Source=$actual; version=$env:RELEASE_VERSION; controls=${{ github.sha }}" | Set-Content windows-validation-summary.md
+        git -C release-source fetch --no-tags origin "refs/tags/v${env:RELEASE_VERSION}:refs/tags/signing-source"
+        if ($LASTEXITCODE -ne 0) { throw 'Production version tag not found.' }
+        $tagCommit = (git -C release-source rev-parse 'refs/tags/signing-source^{commit}').Trim()
+        if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $actual) { throw 'Production version tag does not match the requested source.' }
+    - name: Record Windows runner environment
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        "## Windows runner environment" | Tee-Object -Append windows-validation-summary.md
+        $computerInfo = Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsArchitecture, OsHardwareAbstractionLayer
+        $computerInfo | Format-List | Tee-Object -Append windows-validation-summary.md
+        "" | Tee-Object -Append windows-validation-summary.md
+        "PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE" | Tee-Object -Append windows-validation-summary.md
+        "Runner Node=$(node --version)" | Tee-Object -Append windows-validation-summary.md
+        "Runner npm=$(npm --version)" | Tee-Object -Append windows-validation-summary.md
+        "PowerShell=$($PSVersionTable.PSVersion)" | Tee-Object -Append windows-validation-summary.md
+    - name: Install ImageMagick if needed
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $magick = Get-Command magick.exe -ErrorAction SilentlyContinue
+        if (-not $magick) {
+          choco install imagemagick.app --no-progress -y
+        }
 
-      - name: Verify release source
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $actual = (git rev-parse HEAD).Trim()
-          "RELEASE_SOURCE_COMMIT=$actual" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "## Release source" | Tee-Object windows-validation-summary.md
-          "Requested source=$env:RELEASE_SOURCE_REF" | Tee-Object -Append windows-validation-summary.md
-          "Checked out source=$actual" | Tee-Object -Append windows-validation-summary.md
-          "Version=$env:RELEASE_VERSION" | Tee-Object -Append windows-validation-summary.md
-          if ($env:RELEASE_SOURCE_REF -match '^[0-9a-fA-F]{40}$' -and $actual.ToLowerInvariant() -ne $env:RELEASE_SOURCE_REF.ToLowerInvariant()) {
-            throw "Checked out HEAD does not match requested source commit."
+        $magick = Get-Command magick.exe -ErrorAction SilentlyContinue
+        if (-not $magick) {
+          throw "ImageMagick magick.exe not found after installation."
+        }
+
+        Split-Path -Parent $magick.Source | Out-File -FilePath $env:GITHUB_PATH -Append
+        "ImageMagick=$($magick.Source)" | Tee-Object -Append windows-validation-summary.md
+    - name: Build unsigned staging tree (not distributable)
+      shell: pwsh
+      run: .\scripts\build-windows-installer.ps1 -Version $env:RELEASE_VERSION -SourceRoot (Join-Path $pwd "release-source")
+        -StageOnly
+    - name: Measure per-release signature demand without signing
+      shell: pwsh
+      run: |2
+         . .\scripts\windows-signing-common.ps1
+        $stage = Join-Path $pwd 'release-source/.dist/windows-x64/stage'
+        $items = @(Get-WindowsCodeFiles $stage | ForEach-Object {
+          [pscustomobject]@{ path = [IO.Path]::GetRelativePath($stage, $_.FullName); status = [string](Get-AuthenticodeSignature -LiteralPath $_.FullName).Status }
+        })
+        $items | ConvertTo-Json -Depth 3 | Set-Content windows-signing-workload.json
+        $items | Group-Object status | Select-Object Name,Count | Format-Table | Out-String | Tee-Object -Append windows-validation-summary.md
+        'Additional Inno-generated installer/uninstaller signatures are counted during the actual signing run.' | Tee-Object -Append windows-validation-summary.md
+        Get-Content windows-validation-summary.md | Out-File $env:GITHUB_STEP_SUMMARY -Append
+    - name: Archive staging tree
+      shell: pwsh
+      run: |
+        $stage = Join-Path $pwd 'release-source/.dist/windows-x64/stage'
+        if (@(Get-ChildItem $stage -Recurse -Force -File -Include '.env', '.env.*').Count) { throw 'Environment file in package.' }
+        & 7z a -tzip windows-stage.zip "$stage\*"
+        if ($LASTEXITCODE -ne 0) { throw 'Stage archive failed.' }
+    - name: Transfer stage to signing job
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: windows-stage-${{ github.run_id }}
+        path: |-
+          windows-stage.zip
+          windows-validation-summary.md
+          windows-signing-workload.json
+        retention-days: 1
+        if-no-files-found: error
+  sign:
+    name: Sign and timestamp Windows package
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 45
+    environment: windows-release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+      ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+      ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+      CERTIFYD_SIGNING_SUBJECT: ${{ vars.CERTIFYD_SIGNING_SUBJECT }}
+      CERTIFYD_SIGNING_PROVIDER: ${{ vars.CERTIFYD_SIGNING_PROVIDER }}
+      CERTIFYD_TIMESTAMP_URL: ${{ vars.CERTIFYD_TIMESTAMP_URL }}
+    steps:
+    - name: Check out trusted packaging controls
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - name: Download same-run staging tree
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: windows-stage-${{ github.run_id }}
+    - name: Extract staging tree
+      shell: pwsh
+      run: Expand-Archive windows-stage.zip .dist/windows-x64/stage
+    - name: Install Inno Setup if needed
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+        if (-not $iscc) {
+          choco install innosetup --version=6.4.3 --no-progress -y
+        }
+
+        $candidates = @(
+          (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source,
+          "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+          "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+        ) | Where-Object { $_ -and (Test-Path $_) }
+
+        if (-not $candidates -or -not $candidates[0]) {
+          throw "Inno Setup compiler not found after installation."
+        }
+
+        $isccPath = $candidates[0]
+        Split-Path -Parent $isccPath | Out-File -FilePath $env:GITHUB_PATH -Append
+        "Inno Setup compiler=$isccPath" | Tee-Object -Append windows-validation-summary.md
+    - name: Validate signing configuration
+      shell: pwsh
+      env:
+        AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+        AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+        AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      run: |
+        foreach ($name in @('CERTIFYD_SIGNING_PROVIDER','CERTIFYD_TIMESTAMP_URL','AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','ARTIFACT_SIGNING_ENDPOINT','ARTIFACT_SIGNING_ACCOUNT','ARTIFACT_SIGNING_PROFILE','CERTIFYD_SIGNING_SUBJECT')) {
+          if (-not [Environment]::GetEnvironmentVariable($name)) { throw "Missing windows-release environment variable: $name" }
+        }
+        "publisher=$env:CERTIFYD_SIGNING_SUBJECT" | Out-File $env:GITHUB_OUTPUT -Append
+      id: configuration
+    - name: Install and verify signing tools
+      shell: pwsh
+      run: .\scripts\initialize-windows-signing.ps1
+    - name: Authenticate using short-lived GitHub OIDC
+      uses: Azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+      with:
+        client-id: ${{ vars.AZURE_CLIENT_ID }}
+        tenant-id: ${{ vars.AZURE_TENANT_ID }}
+        subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    - name: Sign payload, installer and uninstaller; verify timestamps
+      shell: pwsh
+      run: .\scripts\sign-windows-release.ps1 -StageRoot .dist/windows-x64/stage -OutputDirectory .dist/windows-x64/installer
+        -Version $env:RELEASE_VERSION -SourceCommit $env:RELEASE_SOURCE_REF
+    - name: Remove Azure session
+      if: always()
+      shell: pwsh
+      run: |-
+        az logout
+        az account clear
+    - name: Transfer candidate for isolated installation testing
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: windows-signed-unvalidated-${{ github.run_id }}
+        path: .dist/windows-x64/installer/*
+        retention-days: 1
+        if-no-files-found: error
+    outputs:
+      publisher: ${{ steps.configuration.outputs.publisher }}
+    if: inputs.sign_release && vars.WINDOWS_SIGNING_ENABLED == 'true' && vars.CERTIFYD_SIGNING_PROVIDER == 'artifact-signing'
+  validate:
+    name: Verify signatures and installed release
+    needs: sign
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CERTIFYD_SIGNING_SUBJECT: ${{ needs.sign.outputs.publisher }}
+    steps:
+    - name: Check out trusted packaging controls
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - name: Download original stage
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: windows-stage-${{ github.run_id }}
+    - name: Extract original stage
+      shell: pwsh
+      run: Expand-Archive windows-stage.zip .dist/windows-x64/stage
+    - name: Download signed candidate
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: windows-signed-unvalidated-${{ github.run_id }}
+        path: .dist/windows-x64/installer
+    - name: Install verification tools (no Azure credentials)
+      shell: pwsh
+      run: .\scripts\initialize-windows-signing.ps1 -VerificationOnly
+    - name: Inspect packaged output
+      id: package
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = "Stop"
+        $expectedName = "Certifyd-Core-Setup-$env:RELEASE_VERSION-win-x64-signed.exe"
+        $installer = Get-ChildItem ".dist\windows-x64\installer" -Filter "*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (-not $installer) {
+          throw "Expected installer artifact was not produced."
+        }
+        if ($installer.Name -ne $expectedName) {
+          throw "Unexpected installer name: $($installer.Name); expected $expectedName"
+        }
+
+        . .\scripts\windows-signing-common.ps1
+        Assert-WindowsSignature -Path $installer.FullName -RequirePublisher
+        $inventoryPath = (Resolve-Path '.dist/windows-x64/installer/signature-inventory.json').Path
+        $inventory = Get-Content $inventoryPath -Raw | ConvertFrom-Json
+        if ($inventory.sourceCommit -cne $env:RELEASE_SOURCE_REF -or $inventory.version -cne $env:RELEASE_VERSION) { throw 'Release provenance mismatch.' }
+        if ((Get-FileHash $installer.FullName -Algorithm SHA256).Hash -ne $inventory.installerSha256) { throw 'Signed installer hash mismatch.' }
+        "CERTIFYD_SIGNATURE_INVENTORY=$inventoryPath" | Out-File $env:GITHUB_ENV -Append
+        $stage = Resolve-Path ".dist\windows-x64\stage"
+        $nodeExe = Join-Path $stage "runtime\node\node.exe"
+        $npmCmd = Join-Path $stage "runtime\node\npm.cmd"
+        $apiDir = Join-Path $stage "app\apps\api"
+        $dashboardIndex = Join-Path $stage "app\apps\dashboard\dist\index.html"
+        $prismaClient = Join-Path $apiDir "node_modules\.prisma\client"
+        $prismaEngines = Join-Path $apiDir "node_modules\@prisma\engines"
+        $envFiles = Get-ChildItem $stage -Recurse -Force -File -Include ".env", ".env.*" -ErrorAction SilentlyContinue
+        if ($envFiles) {
+          throw "Packaged .env file found: $($envFiles[0].FullName)"
+        }
+
+        foreach ($path in @($nodeExe, $npmCmd, $apiDir, $dashboardIndex, $prismaClient, $prismaEngines)) {
+          if (-not (Test-Path $path)) {
+            throw "Missing expected packaged path: $path"
           }
+        }
 
-      - name: Record Windows runner environment
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          "## Windows runner environment" | Tee-Object -Append windows-validation-summary.md
-          $computerInfo = Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsArchitecture, OsHardwareAbstractionLayer
-          $computerInfo | Format-List | Tee-Object -Append windows-validation-summary.md
-          "" | Tee-Object -Append windows-validation-summary.md
-          "PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE" | Tee-Object -Append windows-validation-summary.md
-          "Runner Node=$(node --version)" | Tee-Object -Append windows-validation-summary.md
-          "Runner npm=$(npm --version)" | Tee-Object -Append windows-validation-summary.md
-          "PowerShell=$($PSVersionTable.PSVersion)" | Tee-Object -Append windows-validation-summary.md
+        $windowsEngines = Get-ChildItem $prismaEngines -Recurse | Where-Object { $_.Name -match "windows|query_engine|schema-engine" }
+        if (-not $windowsEngines) {
+          throw "No Prisma engine artifacts found in packaged API dependencies."
+        }
 
-      - name: Install Inno Setup if needed
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            choco install innosetup --no-progress -y
-          }
+        $nodeVersion = (& $nodeExe --version).Trim()
+        $prismaVersion = (& $npmCmd --prefix $apiDir exec -- prisma --version) -join "`n"
+        $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash
+        $size = $installer.Length
 
-          $candidates = @(
-            (Get-Command iscc.exe -ErrorAction SilentlyContinue).Source,
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { $_ -and (Test-Path $_) }
+        "INSTALLER_PATH=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "INSTALLER_NAME=$($installer.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "INSTALLER_SIZE=$size" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "INSTALLER_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append
+        "BUNDLED_NODE=$nodeVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          if (-not $candidates -or -not $candidates[0]) {
-            throw "Inno Setup compiler not found after installation."
-          }
-
-          $isccPath = $candidates[0]
-          Split-Path -Parent $isccPath | Out-File -FilePath $env:GITHUB_PATH -Append
-          "Inno Setup compiler=$isccPath" | Tee-Object -Append windows-validation-summary.md
-
-      - name: Install ImageMagick if needed
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $magick = Get-Command magick.exe -ErrorAction SilentlyContinue
-          if (-not $magick) {
-            choco install imagemagick.app --no-progress -y
-          }
-
-          $magick = Get-Command magick.exe -ErrorAction SilentlyContinue
-          if (-not $magick) {
-            throw "ImageMagick magick.exe not found after installation."
-          }
-
-          Split-Path -Parent $magick.Source | Out-File -FilePath $env:GITHUB_PATH -Append
-          "ImageMagick=$($magick.Source)" | Tee-Object -Append windows-validation-summary.md
-
-      - name: Build Windows installer
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          .\scripts\build-windows-installer.ps1 -Version $env:RELEASE_VERSION
-
-      - name: Inspect packaged output
-        id: package
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $expectedName = "Certifyd-Core-Setup-$env:RELEASE_VERSION-win-x64.exe"
-          $installer = Get-ChildItem ".dist\windows-x64\installer" -Filter "*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $installer) {
-            throw "Expected installer artifact was not produced."
-          }
-          if ($installer.Name -ne $expectedName) {
-            throw "Unexpected installer name: $($installer.Name); expected $expectedName"
-          }
-
-          $stage = Resolve-Path ".dist\windows-x64\stage"
-          $nodeExe = Join-Path $stage "runtime\node\node.exe"
-          $npmCmd = Join-Path $stage "runtime\node\npm.cmd"
-          $apiDir = Join-Path $stage "app\apps\api"
-          $dashboardIndex = Join-Path $stage "app\apps\dashboard\dist\index.html"
-          $prismaClient = Join-Path $apiDir "node_modules\.prisma\client"
-          $prismaEngines = Join-Path $apiDir "node_modules\@prisma\engines"
-          $envFiles = Get-ChildItem $stage -Recurse -Force -File -Include ".env", ".env.*" -ErrorAction SilentlyContinue
-          if ($envFiles) {
-            throw "Packaged .env file found: $($envFiles[0].FullName)"
-          }
-
-          foreach ($path in @($nodeExe, $npmCmd, $apiDir, $dashboardIndex, $prismaClient, $prismaEngines)) {
-            if (-not (Test-Path $path)) {
-              throw "Missing expected packaged path: $path"
-            }
-          }
-
-          $windowsEngines = Get-ChildItem $prismaEngines -Recurse | Where-Object { $_.Name -match "windows|query_engine|schema-engine" }
-          if (-not $windowsEngines) {
-            throw "No Prisma engine artifacts found in packaged API dependencies."
-          }
-
-          $nodeVersion = (& $nodeExe --version).Trim()
-          $prismaVersion = (& $npmCmd --prefix $apiDir exec -- prisma --version) -join "`n"
-          $hash = (Get-FileHash $installer.FullName -Algorithm SHA256).Hash
-          $size = $installer.Length
-
-          "INSTALLER_PATH=$($installer.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "INSTALLER_NAME=$($installer.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "INSTALLER_SIZE=$size" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "INSTALLER_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "BUNDLED_NODE=$nodeVersion" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-          "## Packaged output" | Tee-Object -Append windows-validation-summary.md
-          "Installer=$($installer.Name)" | Tee-Object -Append windows-validation-summary.md
-          "Installer size=$size" | Tee-Object -Append windows-validation-summary.md
-          "SHA-256=$hash" | Tee-Object -Append windows-validation-summary.md
-          "Source commit=$env:RELEASE_SOURCE_COMMIT" | Tee-Object -Append windows-validation-summary.md
-          "Bundled Node=$nodeVersion" | Tee-Object -Append windows-validation-summary.md
-          "Prisma version:" | Tee-Object -Append windows-validation-summary.md
-          $prismaVersion | Tee-Object -Append windows-validation-summary.md
-
-      - name: Silent install and runtime validation
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          function Wait-ForHealth {
-            param([int]$Seconds = 60)
-            $deadline = (Get-Date).AddSeconds($Seconds)
-            do {
-              try {
-                $response = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:4000/health" -TimeoutSec 2
-                if ($response.StatusCode -eq 200) { return $true }
-              } catch {
-                Start-Sleep -Milliseconds 750
-              }
-            } while ((Get-Date) -lt $deadline)
-            return $false
-          }
-
-          function Assert-Path {
-            param([string]$Path)
-            if (-not (Test-Path $Path)) {
-              throw "Missing expected path: $Path"
-            }
-          }
-
-          function Invoke-ExeChecked {
-            param(
-              [Parameter(Mandatory = $true)][string]$FilePath,
-              [Parameter(Mandatory = $true)][string[]]$Arguments,
-              [Parameter(Mandatory = $true)][string]$Label
-            )
-            $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -Wait -PassThru
-            "$Label exit code=$($process.ExitCode)" | Tee-Object -Append windows-validation-summary.md
-            if ($process.ExitCode -ne 0) {
-              throw "$Label failed with exit code $($process.ExitCode)"
-            }
-          }
-
-          $originalLocalAppData = $env:LOCALAPPDATA
-          $ciLocalAppData = Join-Path $env:RUNNER_TEMP "CertifydCoreLocalAppData"
-          $installDir = Join-Path $env:RUNNER_TEMP "Certifyd Core App"
-          $installer = $env:INSTALLER_PATH
-          New-Item -ItemType Directory -Force -Path $ciLocalAppData | Out-Null
-
-          $env:LOCALAPPDATA = $ciLocalAppData
-          $dataRoot = Join-Path $ciLocalAppData "ContentBox"
-          $dbPath = Join-Path $dataRoot "contentbox.db"
-          $desktopShortcut = Join-Path ([Environment]::GetFolderPath("Desktop")) "Certifyd Core.lnk"
-
-          "## Silent install and runtime validation" | Tee-Object -Append windows-validation-summary.md
-          $beta18Installer = Join-Path $env:RUNNER_TEMP "Certifyd-Core-Setup-0.1.0-beta.18-win-x64.exe"
-          Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/BEATiFYAUDIO/contentbox/releases/download/v0.1.0-beta.18/Certifyd-Core-Setup-0.1.0-beta.18-win-x64.exe" -OutFile $beta18Installer
-          $beta18Hash = (Get-FileHash $beta18Installer -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($beta18Hash -ne "17de26ddd9c1bd59549b5539d5312736ea3ad4af13f8bafbfe2a001cd30fb717") {
-            throw "Downloaded Beta 18 installer checksum did not match the published release."
-          }
-          Invoke-ExeChecked $beta18Installer @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$installDir`"", "/TASKS=desktopicon") "Beta 18 install"
-          New-Item -ItemType Directory -Force -Path (Join-Path $dataRoot "config"), (Join-Path $dataRoot "state") | Out-Null
-          Set-Content -Path (Join-Path $dataRoot "upgrade-preservation-marker.txt") -Value "preserve Beta 18 user data" -Encoding UTF8
-          @(
-            "DB_MODE=basic",
-            "CONTENTBOX_ROOT=$dataRoot",
-            "DATABASE_URL=file:$($dbPath.Replace('\', '/'))",
-            "CONTENTBOX_PRIVATE_BIND=public",
-            "CONTENTBOX_PRIVATE_ALLOWED_HOSTS=127.0.0.1,localhost,192.168.10.25",
-            "PUBLIC_MODE=off",
-            "PORT=4000",
-            "APP_BASE_URL=http://192.168.10.25:4000",
-            "JWT_SECRET=ci-only-ephemeral-launcher-validation-secret"
-          ) | Set-Content -Path (Join-Path $dataRoot "config\api.env") -Encoding UTF8
-          Set-Content -Path (Join-Path $dataRoot "state\lan-enabled") -Value "enabled" -Encoding ASCII
-          Set-Content -Path (Join-Path $dataRoot "state\launcher-lan-hosts.txt") -Value "192.168.10.25" -Encoding ASCII
-
-          Invoke-ExeChecked $installer @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$installDir`"", "/TASKS=desktopicon") "Beta 19 upgrade over Beta 18"
-          Assert-Path (Join-Path $dataRoot "upgrade-preservation-marker.txt")
-
-          Assert-Path (Join-Path $installDir "runtime\node\node.exe")
-          Assert-Path (Join-Path $installDir "apps\api\src\server.ts")
-          Assert-Path (Join-Path $installDir "apps\dashboard\dist\index.html")
-          Assert-Path (Join-Path $installDir "launcher\CertifydCore.Launcher.ps1")
-          Assert-Path (Join-Path $installDir "launcher\CertifydCore.Control.ps1")
-          Assert-Path (Join-Path $installDir "launcher\CertifydCore.Firewall.ps1")
-          Assert-Path (Join-Path $installDir "launcher\CertifydCore.Stop.ps1")
-          Assert-Path (Join-Path $installDir "launcher\CertifydCore.Status.ps1")
-          Assert-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Certifyd Core\Certifyd Core.lnk")
-          if (Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Certifyd Core\Stop Certifyd Core.lnk")) { throw "Legacy Stop shortcut was not removed" }
-          if (Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Certifyd Core\Certifyd Core Status.lnk")) { throw "Legacy Status shortcut was not removed" }
-          Assert-Path $desktopShortcut
-
-          "Silent install=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Desktop and Start Menu shortcuts=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Install dir=$installDir" | Tee-Object -Append windows-validation-summary.md
-          "CI LOCALAPPDATA=$ciLocalAppData" | Tee-Object -Append windows-validation-summary.md
-
-          # Exercise the normal installed shortcut and its LAN path under Windows
-          # PowerShell 5.1. This path previously collided with the read-only,
-          # case-insensitive $Host automatic variable.
-          $env:CERTIFYD_LAUNCHER_NO_UI = "1"
-          $env:CERTIFYD_NO_BROWSER = "1"
-          $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($desktopShortcut)
-          if ($shortcut.TargetPath -notmatch '(?i)powershell\.exe$' -or $shortcut.Arguments -notlike '*CertifydCore.Control.ps1*') {
-            throw "Desktop shortcut does not target the installed Certifyd Core tray controller."
-          }
-          $windowsPowerShellVersion = (& powershell.exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString()').Trim()
-          if (-not $windowsPowerShellVersion.StartsWith('5.1')) {
-            throw "Expected Windows PowerShell 5.1, found $windowsPowerShellVersion."
-          }
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:GITHUB_WORKSPACE "scripts\tests\windows_launcher_powershell51.ps1") -LauncherPath (Join-Path $installDir "launcher\CertifydCore.Launcher.ps1")
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows PowerShell 5.1 LAN host case regression failed with exit code $LASTEXITCODE."
-          }
-          "Windows PowerShell 5.1 zero/one/multiple LAN address cases=PASS" | Tee-Object -Append windows-validation-summary.md
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "launcher\CertifydCore.Launcher.ps1") -Lan
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installed LAN launcher failed under Windows PowerShell 5.1 with exit code $LASTEXITCODE."
-          }
-          if (-not (Wait-ForHealth -Seconds 75)) {
-            Get-Content (Join-Path $dataRoot "logs\certifyd-core.err.log") -ErrorAction SilentlyContinue
-            throw "Core did not pass /health after launch."
-          }
-
-          Assert-Path $dbPath
-          $health = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:4000/health" -TimeoutSec 5
-          if ($health.StatusCode -ne 200) {
-            throw "/health returned $($health.StatusCode)"
-          }
-          $dashboard = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:4000/" -TimeoutSec 5
-          if ($dashboard.StatusCode -ne 200) {
-            throw "Dashboard returned $($dashboard.StatusCode)"
-          }
-
-          "Core start=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Beta 18 in-place upgrade=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Installed LAN launcher under Windows PowerShell $windowsPowerShellVersion=PASS" | Tee-Object -Append windows-validation-summary.md
-          "/health=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Dashboard=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Database exists=PASS" | Tee-Object -Append windows-validation-summary.md
-
-          $pidFile = Join-Path $dataRoot "state\certifyd-core.pid"
-          Assert-Path $pidFile
-          $pidBeforeRepeatLaunch = (Get-Content $pidFile -Raw).Trim()
-          $env:CERTIFYD_NO_BROWSER = "1"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "launcher\CertifydCore.Launcher.ps1")
-          Remove-Item Env:CERTIFYD_NO_BROWSER -ErrorAction SilentlyContinue
-          $pidAfterRepeatLaunch = (Get-Content $pidFile -Raw).Trim()
-          if ($pidAfterRepeatLaunch -ne $pidBeforeRepeatLaunch) {
-            throw "Repeated launcher invocation replaced the healthy Core process ($pidBeforeRepeatLaunch -> $pidAfterRepeatLaunch)."
-          }
-          $matchingCoreProcesses = @(Get-CimInstance Win32_Process | Where-Object {
-            $_.ExecutablePath -eq (Join-Path $installDir "runtime\node\node.exe") -and
-            $_.CommandLine -match 'src[\\/]server\.ts'
-          })
-          if ($matchingCoreProcesses.Count -ne 1) {
-            throw "Repeated launcher invocation left $($matchingCoreProcesses.Count) installed Core API processes; expected exactly one."
-          }
-          $coreProcess = Get-Process -Id $matchingCoreProcesses[0].ProcessId -ErrorAction Stop
-          if ($coreProcess.MainWindowHandle -ne 0) {
-            throw "Installed Core API process owns a visible console window."
-          }
-          "Core API console hidden=PASS" | Tee-Object -Append windows-validation-summary.md
-          Start-Process -FilePath $shortcut.TargetPath -ArgumentList $shortcut.Arguments -WorkingDirectory $shortcut.WorkingDirectory
-          Start-Sleep -Seconds 3
-          $controllerProcesses = @(Get-CimInstance Win32_Process | Where-Object {
-            $_.Name -ieq "powershell.exe" -and
-            $_.CommandLine -like "*CertifydCore.Control.ps1*" -and
-            $_.CommandLine -like "*$installDir*"
-          })
-          if ($controllerProcesses.Count -ne 1) {
-            throw "Desktop shortcut left $($controllerProcesses.Count) tray controller processes; expected exactly one."
-          }
-          "Installed desktop shortcut tray-controller command=PASS" | Tee-Object -Append windows-validation-summary.md
-          $controllerProcess = Get-Process -Id $controllerProcesses[0].ProcessId -ErrorAction Stop
-          if ($controllerProcess.MainWindowHandle -ne 0) {
-            throw "Installed tray controller owns a visible console window."
-          }
-          "Tray controller running without visible console=PASS" | Tee-Object -Append windows-validation-summary.md
-          "Repeated launch single-process behavior=PASS" | Tee-Object -Append windows-validation-summary.md
-
-          $statusOutput = "`n" | powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "launcher\CertifydCore.Status.ps1") 2>&1 | Out-String
-          if ($statusOutput -notmatch "Alive:\s+True" -or $statusOutput -notmatch "Health:\s+True") {
-            $statusOutput
-            throw "Status helper did not report the running Core state."
-          }
-          "Status=PASS" | Tee-Object -Append windows-validation-summary.md
-
-          Set-Content -Path (Join-Path $dataRoot "ci-preservation-marker.txt") -Value "preserve user data" -Encoding UTF8
-          $dbSizeBefore = (Get-Item $dbPath).Length
-
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "launcher\CertifydCore.Stop.ps1")
-          Start-Sleep -Seconds 2
-          try {
-            Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:4000/health" -TimeoutSec 2 | Out-Null
-            throw "Core still responded after stop."
-          } catch {
-            if ($_.Exception.Message -eq "Core still responded after stop.") { throw }
-          }
-          "Stop=PASS" | Tee-Object -Append windows-validation-summary.md
-
-          # Stop only the tray controller started from this isolated install.
-          foreach ($controller in $controllerProcesses) {
-            Stop-Process -Id $controller.ProcessId -Force -ErrorAction SilentlyContinue
-          }
-          Remove-Item Env:CERTIFYD_LAUNCHER_NO_UI -ErrorAction SilentlyContinue
-          Remove-Item Env:CERTIFYD_NO_BROWSER -ErrorAction SilentlyContinue
-
-          Invoke-ExeChecked $installer @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/DIR=`"$installDir`"", "/TASKS=desktopicon") "Silent reinstall"
-          Assert-Path (Join-Path $dataRoot "ci-preservation-marker.txt")
-          Assert-Path $dbPath
-          "Reinstall=PASS" | Tee-Object -Append windows-validation-summary.md
-
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "launcher\CertifydCore.Launcher.ps1")
-          if (-not (Wait-ForHealth -Seconds 75)) {
-            throw "Core did not pass /health after reinstall launch."
-          }
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $installDir "launcher\CertifydCore.Stop.ps1")
-          "Restart persistence=PASS" | Tee-Object -Append windows-validation-summary.md
-
-          $uninstaller = Join-Path $installDir "unins000.exe"
-          Assert-Path $uninstaller
-          Invoke-ExeChecked $uninstaller @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") "Silent uninstall"
-          Start-Sleep -Seconds 2
-
-          if (Test-Path (Join-Path $installDir "launcher\CertifydCore.Launcher.ps1")) {
-            throw "Application files were not removed by uninstall."
-          }
-          if (Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Certifyd Core")) {
-            throw "Start Menu shortcuts were not removed by uninstall."
-          }
-          if (Test-Path (Join-Path ([Environment]::GetFolderPath("Desktop")) "Certifyd Core.lnk")) {
-            throw "Desktop shortcut was not removed by uninstall."
-          }
-          Assert-Path $dataRoot
-          Assert-Path $dbPath
-          Assert-Path (Join-Path $dataRoot "ci-preservation-marker.txt")
-          $dbSizeAfter = (Get-Item $dbPath).Length
-          if ($dbSizeAfter -le 0 -or $dbSizeBefore -le 0) {
-            throw "Database size was unexpectedly empty."
-          }
-
-          "Uninstall=PASS" | Tee-Object -Append windows-validation-summary.md
-          "User data preserved=PASS" | Tee-Object -Append windows-validation-summary.md
-          "DB size before reinstall=$dbSizeBefore" | Tee-Object -Append windows-validation-summary.md
-          "DB size after uninstall=$dbSizeAfter" | Tee-Object -Append windows-validation-summary.md
-
-          $env:LOCALAPPDATA = $originalLocalAppData
-
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: certifyd-core-windows-installer-${{ env.RELEASE_VERSION }}
-          path: |
-            .dist/windows-x64/installer/*.exe
-            windows-validation-summary.md
-          if-no-files-found: error
+        "## Packaged output" | Tee-Object -Append windows-validation-summary.md
+        "Installer=$($installer.Name)" | Tee-Object -Append windows-validation-summary.md
+        "Installer size=$size" | Tee-Object -Append windows-validation-summary.md
+        "SHA-256=$hash" | Tee-Object -Append windows-validation-summary.md
+        "Source commit=$env:RELEASE_SOURCE_COMMIT" | Tee-Object -Append windows-validation-summary.md
+        "Bundled Node=$nodeVersion" | Tee-Object -Append windows-validation-summary.md
+        "Prisma version:" | Tee-Object -Append windows-validation-summary.md
+        $prismaVersion | Tee-Object -Append windows-validation-summary.md
+    - name: Verify installed signatures and existing runtime/data preservation
+      shell: pwsh
+      run: .\scripts\test-windows-installed-release.ps1
+    - name: Publish validated candidate for founder review only
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: certifyd-core-windows-signed-${{ env.RELEASE_VERSION }}-${{ github.run_id }}
+        path: |-
+          .dist/windows-x64/installer/*
+          windows-validation-summary.md
+        if-no-files-found: error
+        retention-days: 14
+    - name: Record validation summary
+      if: always()
+      shell: pwsh
+      run: if (Test-Path windows-validation-summary.md) { Get-Content windows-validation-summary.md | Out-File $env:GITHUB_STEP_SUMMARY
+        -Append }

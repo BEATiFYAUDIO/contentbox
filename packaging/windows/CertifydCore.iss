@@ -10,7 +10,13 @@
   #define AppVersion "0.1.0-beta"
 #endif
 
+#ifndef SignedRelease
+  #error Unsigned releases are disabled; use scripts/sign-windows-release.ps1
+#endif
+
 [Setup]
+SignTool=CertifydCodeSigning
+SignedUninstaller=yes
 AppId={{6A48F773-4382-4B42-A816-9B7F83E35D4C}
 AppName=Certifyd Core
 AppVersion={#AppVersion}
@@ -22,7 +28,7 @@ DefaultDirName={localappdata}\Certifyd Core
 DefaultGroupName=Certifyd Core
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
-OutputBaseFilename=Certifyd-Core-Setup-{#AppVersion}-win-x64
+OutputBaseFilename=Certifyd-Core-Setup-{#AppVersion}-win-x64-signed
 SetupIconFile={#SourceDir}\assets\certifyd-core.ico
 UninstallDisplayIcon={app}\assets\certifyd-core.ico
 Compression=lzma2
