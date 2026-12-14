@@ -91,3 +91,6 @@ $passed++
 $env:CERTIFYD_TIMESTAMP_URL = 'file:///untrusted'
 Expect-Failure { Add-WindowsSignature 'test.exe' } 'timestamp URL'
 Write-Host "Signing gate regression cases: $passed PASS"
+# Expected native failures above must not leak into the Actions PowerShell wrapper.
+# Reaching this point means every assertion passed; real failures throw before here.
+$global:LASTEXITCODE = 0
