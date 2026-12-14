@@ -16,7 +16,15 @@ name: Windows Installer Validation
         description: Enable signing only after provider activation is separately approved
         type: boolean
         required: true
-        default: false
+        default: true
+      verify_signed_run:
+        description: Optional successful signing run ID; validate its existing artifact without rebuilding or signing
+        required: false
+        default: ''
+      public_installer_url:
+        description: Optional exact GitHub release URL for post-publication byte and signature validation
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -29,7 +37,7 @@ env:
 jobs:
   build:
     name: Build exact source without signing credentials
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/windows-artifact-signing'
+    if: inputs.verify_signed_run == '' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/windows-artifact-signing')
     runs-on: windows-2022
     timeout-minutes: 75
     steps:
@@ -327,3 +335,55 @@ jobs:
       shell: pwsh
       run: if (Test-Path windows-validation-summary.md) { Get-Content windows-validation-summary.md | Out-File $env:GITHUB_STEP_SUMMARY
         -Append }
+
+  security:
+    name: Validate existing signed installer with Defender enabled
+    if: inputs.verify_signed_run != '' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/feat/windows-artifact-signing')
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    env:
+      CERTIFYD_SIGNING_SUBJECT: CN=Darryl A Hillock, O=Darryl A Hillock, L=Churchill, S=on, C=CA
+      EXPECTED_INSTALLER_SHA256: 443e629620c8639f620cffc42562cb537dcb8d4fb88f91fb8cf5092d95c8a0e9
+      PUBLIC_INSTALLER_URL: ${{ inputs.public_installer_url }}
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        persist-credentials: false
+    - name: Download validated signed artifact without signing credentials
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        name: certifyd-core-windows-signed-${{ inputs.version }}-${{ inputs.verify_signed_run }}
+        run-id: ${{ inputs.verify_signed_run }}
+        github-token: ${{ github.token }}
+    - name: Initialize signature tools and check immutable provenance
+      shell: pwsh
+      run: |
+        .\scripts\initialize-windows-signing.ps1 -VerificationOnly
+        $inventoryPath = (Resolve-Path '.dist/windows-x64/installer/signature-inventory.json').Path
+        $inventory = Get-Content $inventoryPath -Raw | ConvertFrom-Json
+        if ($inventory.sourceCommit -cne $env:RELEASE_SOURCE_REF -or $inventory.version -cne $env:RELEASE_VERSION -or $inventory.publisher -cne $env:CERTIFYD_SIGNING_SUBJECT) { throw 'Release provenance mismatch.' }
+        $installer = (Resolve-Path ".dist/windows-x64/installer/Certifyd-Core-Setup-$env:RELEASE_VERSION-win-x64-signed.exe").Path
+        if ($env:PUBLIC_INSTALLER_URL) {
+          $expected = "https://github.com/BEATiFYAUDIO/contentbox/releases/download/v$env:RELEASE_VERSION/Certifyd-Core-Setup-$env:RELEASE_VERSION-win-x64-signed.exe"
+          if ($env:PUBLIC_INSTALLER_URL -cne $expected) { throw 'Unexpected public download URL.' }
+          $installer = Join-Path $env:RUNNER_TEMP "Certifyd-Core-Setup-$env:RELEASE_VERSION-win-x64-signed.exe"
+          Invoke-WebRequest $env:PUBLIC_INSTALLER_URL -OutFile $installer
+          'Public HTTPS download completed; its bytes must match the validated signed artifact.' | Out-File windows-validation-summary.md -Append
+        }
+        "INSTALLER_PATH=$installer" | Out-File $env:GITHUB_ENV -Append
+        "CERTIFYD_SIGNATURE_INVENTORY=$inventoryPath" | Out-File $env:GITHUB_ENV -Append
+    - name: Scan and install with Windows security protections enabled
+      shell: pwsh
+      run: .\scripts\test-windows-release-security.ps1
+    - name: Preserve security validation evidence
+      if: always()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: windows-security-validation-${{ github.run_id }}
+        path: |
+          defender-*.json
+          windows-validation-summary.md
+        retention-days: 14
