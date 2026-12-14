@@ -106,6 +106,12 @@ jobs:
         $items | Group-Object status | Select-Object Name,Count | Format-Table | Out-String | Tee-Object -Append windows-validation-summary.md
         'Additional Inno-generated installer/uninstaller signatures are counted during the actual signing run.' | Tee-Object -Append windows-validation-summary.md
         Get-Content windows-validation-summary.md | Out-File $env:GITHUB_STEP_SUMMARY -Append
+    - name: Validate real Authenticode verification tooling without signing
+      shell: pwsh
+      run: |
+        .\scripts\initialize-windows-signing.ps1 -VerificationOnly
+        . .\scripts\windows-signing-common.ps1
+        Assert-WindowsSignature -Path (Join-Path $pwd 'release-source/.dist/windows-x64/stage/runtime/node/node.exe')
     - name: Archive staging tree
       shell: pwsh
       run: |

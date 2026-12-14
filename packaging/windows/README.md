@@ -70,10 +70,12 @@ pwsh -NoProfile -File .\scripts\build-windows-installer.ps1 -Version 0.1.0-beta.
 Unsigned installer compilation is disabled in both the build script and Inno
 recipe. No macOS or Linux workflow is changed.
 
-### Provider selection (activation paused)
+### Provider selection
 
-The founder paused Azure activation on December 14, 2026. Do not purchase, activate,
-configure paid resources or run real signing until a provider is chosen and approved.
+The founder approved resuming Azure Artifact Signing Basic activation on December
+14, 2026, using the existing subscription and Darryl Hillock's individual Canadian
+publisher identity. Signing remains disabled until the Public Trust identity and
+profile are verified. Alternative providers have not been purchased or activated.
 The workflow still permits unsigned *staging and tests*, not unsigned releases.
 `WINDOWS_SIGNING_ENABLED` must remain unset/false at repository level. The optional
 Azure job also requires repository-level `CERTIFYD_SIGNING_PROVIDER=artifact-signing`.
