@@ -4,7 +4,10 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
   throw 'This security setup is restricted to disposable GitHub-hosted Windows runners.'
 }
 $started = Get-Date
-Get-MpComputerStatus | Select-Object AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,AntivirusSignatureVersion | ConvertTo-Json | Set-Content defender-before.json
+Get-MpComputerStatus | Select-Object AMRunningMode,AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,AntivirusSignatureVersion | ConvertTo-Json | Set-Content defender-before.json
+# The hosted image can also force passive mode; restore active antivirus here.
+$passivePolicy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Advanced Threat Protection'
+if (Test-Path $passivePolicy) { Set-ItemProperty -Path $passivePolicy -Name ForceDefenderPassiveMode -Value 0 -Type DWord }
 # Undo the runner image's performance exclusions; never add a release exclusion.
 $pref = Get-MpPreference
 foreach ($property in @('ExclusionPath','ExclusionProcess','ExclusionExtension')) {
@@ -14,8 +17,16 @@ foreach ($property in @('ExclusionPath','ExclusionProcess','ExclusionExtension')
 }
 Set-MpPreference -DisableRealtimeMonitoring $false -DisableBehaviorMonitoring $false -DisableIOAVProtection $false -DisableScriptScanning $false -DisableArchiveScanning $false -DisableBlockAtFirstSeen $false -MAPSReporting Advanced -SubmitSamplesConsent SendSafeSamples -PUAProtection Enabled
 Update-MpSignature
-$status = Get-MpComputerStatus
-foreach ($property in @('AMServiceEnabled','AntivirusEnabled','RealTimeProtectionEnabled','BehaviorMonitorEnabled','IoavProtectionEnabled')) {
+$required = @('AMServiceEnabled','AntivirusEnabled','RealTimeProtectionEnabled','BehaviorMonitorEnabled','IoavProtectionEnabled')
+$deadline = (Get-Date).AddSeconds(90)
+do {
+  $status = Get-MpComputerStatus
+  $missing = @($required | Where-Object { -not $status.$_ })
+  if (-not $missing.Count) { break }
+  Start-Sleep -Seconds 3
+} while ((Get-Date) -lt $deadline)
+$status | Select-Object AMRunningMode,AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,BehaviorMonitorEnabled,IoavProtectionEnabled,AntivirusSignatureVersion | ConvertTo-Json | Set-Content defender-after-activation.json
+foreach ($property in $required) {
   if (-not $status.$property) { throw "Required Windows protection is not enabled: $property" }
 }
 $pref = Get-MpPreference
